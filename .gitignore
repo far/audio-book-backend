@@ -6,3 +6,5 @@ voices/*.onnx
 voices/*.onnx.json
 tmp/
 .pytest_cache/
+.env
+log_*.log

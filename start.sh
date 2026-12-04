@@ -1,41 +1,46 @@
-#!/bin/bash   
+#!/bin/bash
+# Production launcher, meant to be run under supervisor (do not daemonize).
+# Run-as user/group belong in the supervisor program config (user=far1d),
+# not here: uvicorn cannot drop privileges itself.
+set -euo pipefail
 
-# Project directory                               
+# Project directory
 PROJECTDIR=/home/far1d/siamgames/aireader
-# App instance module
-ASGI_MODULE=app.main
-# we will communicte using this unix socket                      
-SOCKFILE="/tmp/app_aireader.sock"
+# App instance
+ASGI_APP=app.main:app
+# nginx talks to us over this unix socket
+SOCKFILE=/tmp/app_aireader.sock
+# Credentials and settings (ELEVENLABS_API_KEY, OPENAI_API_KEY, ...).
+# See .env.example. Never commit .env.
+ENVFILE=.env
 
-# the user to run as
-USER=far1d
-# the group to run as                                            
-GROUP=users
-
-# Number of Workers
-NUM_WORKERS=3
-
-WORKER_CLASS=uvicorn.workers.UvicornWorker
-
-TIMEOUT=300
+# Seconds to let in-flight requests finish on stop/restart.
 GRACEFUL_TIMEOUT=120
-ACCESSLOGFILE=log_access.log
-ERRORLOGFILE=log_error.log
-MAX_REQUESTS=50000
-MAX_REQUEST_JITTER=4
+# Seconds an idle keep-alive connection stays open.
+KEEPALIVE_TIMEOUT=5
+LOGFILE=log_app.log
 
+# A single worker on purpose: sessions live in process memory
+# (InMemorySessionStore), so with several workers a chunk request landing
+# on a different worker than the upload would 404. Each worker would also
+# load its own ~150MB Piper model. Scale with SYNTHESIS_WORKER_POOL_SIZE.
 
-# Activate the virtual environment
-cd $PROJECTDIR
-source .venv/bin/activate
+cd "$PROJECTDIR"
 
-# Create the run directory if it doesn't exist
-#RUNDIR=$(dirname $SOCKFILE)
-#test -d $RUNDIR || mkdir -p $RUNDIR
-#export ELEVENLABS_API_KEY=sk_b891848069e1452cd87d53ef7a095e318af322f359108d12
+ENV_ARGS=()
+if [[ -f $ENVFILE ]]; then
+    ENV_ARGS=(--env-file "$ENVFILE")
+else
+    echo "warning: $PROJECTDIR/$ENVFILE not found, running with Piper only" >&2
+fi
 
-# Start your Unicorn
-# Programs meant to be run under supervisor should not daemonize themselves (do not use --daemon)
-exec .venv/bin/gunicorn ${ASGI_MODULE}:app --worker-class $WORKER_CLASS --timeout $TIMEOUT  --bind=unix:$SOCKFILE --log-file ${ERRORLOGFILE} --access-logfile ${ACCESSLOGFILE} --forwarded-allow-ips=*
-
-
+# Access and error logs both go to LOGFILE (and nowhere else). Alternatively
+# drop the redirect and set stdout_logfile in the supervisor config.
+exec .venv/bin/uvicorn "$ASGI_APP" \
+    --uds "$SOCKFILE" \
+    "${ENV_ARGS[@]}" \
+    --proxy-headers \
+    --forwarded-allow-ips='*' \
+    --timeout-graceful-shutdown "$GRACEFUL_TIMEOUT" \
+    --timeout-keep-alive "$KEEPALIVE_TIMEOUT" \
+    >>"$LOGFILE" 2>&1

@@ -23,12 +23,13 @@ Adapter: `app/infrastructure/tts/elevenlabs_provider.py`, ~70 lines — the deco
 ### Enable
 
 ```bash
-export ELEVENLABS_API_KEY=sk_...
-uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
+cp .env.example .env                # once; .env is gitignored
+# set ELEVENLABS_API_KEY=sk_... in .env
+uv run uvicorn app.main:app --env-file .env --host 0.0.0.0 --port 8000
 curl localhost:8000/tts/providers   # confirm it registered
 ```
 
-The app builds one `Settings` at import, so **restart after changing the environment**. A key present costs nothing by itself: selection is per request and defaults to Piper.
+The app builds one `Settings` at import, so **restart after changing `.env`**. A key present costs nothing by itself: selection is per request and defaults to Piper.
 
 ### Request
 
@@ -86,6 +87,8 @@ There was a retry decorator. Removed: Piper is the default and its failures are 
 
 ## Configuration
 
+Settings are read from the environment. Keep them in a `.env` file: copy `.env.example` to `.env` and fill it in. `.env` is gitignored, so **never put keys in `start.sh` or any other tracked file**. uvicorn loads it with `--env-file .env`. `start.sh` does this for you. Real environment variables take precedence over `.env`.
+
 | Env var | Default | Purpose |
 | --- | --- | --- |
 | `ELEVENLABS_API_KEY` | unset | Registers ElevenLabs when set |
@@ -130,12 +133,30 @@ uv run python -m piper.download_voices en_US-lessac-medium --data-dir voices
 ## Run
 
 ```bash
-uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
+uv run uvicorn app.main:app --env-file .env --host 0.0.0.0 --port 8000
 ```
 
 Bind `0.0.0.0`, not `127.0.0.1`, or a device on the LAN can't reach it.
 
 > **Restarting ends every open session.** Sessions are in-memory with no persistence, so clients' chunk fetches start 404ing and the book must be re-uploaded. You cannot hot-restart mid-listen.
+
+### Production (`start.sh`)
+
+`start.sh` runs uvicorn behind nginx on the unix socket `/tmp/app_aireader.sock`. Run it under supervisor, which owns the run-as user and restarts:
+
+```ini
+[program:aireader]
+command=/home/far1d/siamgames/aireader/start.sh
+user=far1d
+autorestart=true
+stopwaitsecs=130
+```
+
+- **It runs one worker, deliberately.** Sessions live in process memory, so with several workers a chunk request reaching a different worker than its upload gets a 404. Each worker would also load its own ~150MB voice. Don't put gunicorn or `--workers N` in front of it. Scale with `SYNTHESIS_WORKER_POOL_SIZE` instead.
+- **It reads `.env` from the project directory**, and only warns if the file is missing, in which case only Piper is offered.
+- **On stop, in-flight requests get 120s to finish.** `stopwaitsecs` must be longer than that, or supervisor kills the process early.
+- **Logs go to `log_app.log`** in the project directory.
+- **nginx must proxy to the socket and forward headers**, for example `proxy_pass http://unix:/tmp/app_aireader.sock;`. Since uvicorn trusts forwarded headers from any client (`--forwarded-allow-ips='*'`), the socket must stay reachable only by nginx.
 
 ## Pipeline
 
@@ -211,7 +232,7 @@ A 60MB `.onnx` expands to ~150MB resident and is kept warm deliberately. Budget 
 ```bash
 docker build -t aireader-backend .
 docker run -p 8000:8000 \
-  -e ELEVENLABS_API_KEY=sk_... \
+  --env-file .env \
   -v $(pwd)/voices:/app/voices -v $(pwd)/tmp:/app/tmp aireader-backend
 ```
 
